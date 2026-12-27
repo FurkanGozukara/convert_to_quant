@@ -17,15 +17,51 @@ import torch
 from safetensors.torch import save_file
 
 from ..config.layer_config import get_layer_settings
-from ..constants import COMPUTE_DTYPE, FP8_MAX, FP8_MIN, INT8_SYMMETRIC_MAX, NORMALIZE_SCALES_ENABLED, SCALE_DTYPE, T5XXL_REMOVE_KEY_NAMES, TARGET_FP8_DTYPE, TARGET_INT8_DTYPE, resolve_model_filter_patterns
+from ..constants import (
+    COMPUTE_DTYPE,
+    FP8_MAX,
+    FP8_MIN,
+    INT8_SYMMETRIC_MAX,
+    NORMALIZE_SCALES_ENABLED,
+    SCALE_DTYPE,
+    T5XXL_REMOVE_KEY_NAMES,
+    TARGET_FP8_DTYPE,
+    TARGET_INT4_DTYPE,
+    TARGET_INT8_DTYPE,
+    TARGET_W6A8_DTYPE,
+    W6A8_DEFAULT_CONVROT_GROUP_SIZE,
+    W6A8_DEFAULT_GROUP_SIZE,
+    key_matches_model_filters,
+    resolve_model_filter_patterns,
+    resolve_model_filter_regexes,
+)
 from ..converters.learned_mxfp8 import LearnedMXFP8Converter
 from ..converters.learned_nvfp4 import LearnedNVFP4Converter
 from ..converters.learned_rounding import LearnedRoundingConverter
-from ..utils.comfy_quant import create_comfy_quant_tensor, should_skip_layer_for_performance
+from ..utils.comfy_quant import create_comfy_quant_tensor, extract_comfy_quant_dicts, should_skip_layer_for_performance
 from ..utils.logging import error, info, log_debug, minimal, verbose, warning
 from ..utils.memory_efficient_loader import MemoryEfficientSafeOpen
 from ..utils.output_dtype import cast_unquantized_weights, compile_preserve_layers, resolve_output_dtype
 from ..utils.tensor_utils import normalize_tensorwise_scales
+
+
+def resolve_layer_config_format(fmt: str) -> str:
+    """Map a --layer-config entry's "format" string to the internal
+    layer_format used to select a converter (see create_converter_for_format)."""
+    if fmt.startswith("float8"):
+        return "fp8"
+    elif fmt.startswith("int8"):
+        return "int8"
+    elif fmt.startswith("int4") or fmt == "convrot_w4a4":
+        return "int4"
+    elif fmt in ("w6a8_int8", "w6a8"):
+        return "w6a8"
+    elif fmt == "nvfp4":
+        return "nvfp4"
+    elif fmt == "mxfp8":
+        return "mxfp8"
+    else:
+        return "fp8"  # fallback
 
 
 @log_debug
@@ -101,7 +137,11 @@ def convert_to_fp8_scaled(
 
     info(f"Processing: {input_file}\nOutput will be saved to: {output_file}")
     info("-" * 60)
-    if int8:
+    if target_format == "w6a8":
+        info("Target format: W6A8 (w6a8_int8, uniform 6-bit ConvRot + INT8 activations)")
+    elif target_format == "int4":
+        info("Target format: INT4 ConvRot W4A4 (convrot_w4a4)")
+    elif int8:
         scaling_mode = converter_kwargs.get("scaling_mode", "block")
         if scaling_mode == "row":
             info("Target format: INT8 (row-wise quantization)")
@@ -152,7 +192,18 @@ def convert_to_fp8_scaled(
         return
 
     all_keys = loader.keys()
-    resolved_filter_patterns = resolve_model_filter_patterns(filter_flags, all_keys)
+    tensor_shapes = {
+        k: loader.get_shape(k)
+        for k in all_keys if k.endswith(".weight") or k == "adaln_t_table" or k.endswith(".adaln_t_table")
+    }
+    comfy_quant_dicts = (extract_comfy_quant_dicts(loader) if any(k.endswith(".comfy_quant") for k in all_keys) else None)
+    resolved_filter_patterns = resolve_model_filter_patterns(
+        filter_flags,
+        all_keys,
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+    resolved_filter_regexes = resolve_model_filter_regexes(filter_flags)
 
     # Read original file metadata to preserve during conversion
     original_metadata = loader.metadata()
@@ -165,6 +216,7 @@ def convert_to_fp8_scaled(
     converter_kwargs["target_format"] = target_format
     converter_kwargs["no_learned_rounding"] = no_learned_rounding
     converter_kwargs["device"] = device
+    converter_kwargs["low_memory"] = low_memory
 
     # Add ConvRot options to converter kwargs
     converter_kwargs["convrot"] = convrot
@@ -180,7 +232,7 @@ def convert_to_fp8_scaled(
 
     # Get format-aware block_size default (converters handle their own fixed sizes)
     # This is only used for metadata/display; converters use their __init__ defaults
-    format_block_sizes = {"nvfp4": 16, "mxfp8": 32, "int8": 128, "fp8": 64}
+    format_block_sizes = {"nvfp4": 16, "mxfp8": 32, "int8": 128, "fp8": 64, "int4": 64, "w6a8": W6A8_DEFAULT_GROUP_SIZE}
     block_size = converter_kwargs.get("block_size") or format_block_sizes.get(target_format, 64)
 
     # Helper function to create converter for a specific format type
@@ -193,7 +245,7 @@ def convert_to_fp8_scaled(
         """Create appropriate converter instance for the given format.
 
         Args:
-            fmt: Format string (fp8, int8, mxfp8, nvfp4)
+            fmt: Format string (fp8, int8, mxfp8, nvfp4, int4, w6a8)
             overrides: Parameter overrides for this specific converter
             is_primary: If True, inherit no_learned_rounding from global --simple.
                         If False (custom/fallback), only use override value.
@@ -226,6 +278,47 @@ def convert_to_fp8_scaled(
                 if k not in ("target_format", "scaling_mode", "block_size", "primary_int8_convrot_compat")
             }
             return LearnedNVFP4Converter(**nvfp4_kwargs)
+        elif fmt == "int4":
+            from ..converters.int4_converter import INT4Converter
+            grp_size = None
+            if overrides and "convrot_group_size" in overrides:
+                grp_size = overrides["convrot_group_size"]
+            elif fmt == target_format and kwargs.get("convrot_group_size") and kwargs.get("convrot_group_size") != 256:
+                grp_size = kwargs.get("convrot_group_size")
+            else:
+                grp_size = 64
+
+            int4_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k not in ("target_format", "scaling_mode", "block_size", "primary_int8_convrot_compat")
+            }
+            int4_kwargs["convrot"] = True
+            int4_kwargs["convrot_group_size"] = grp_size
+            int4_kwargs["has_bias"] = True
+            if overrides:
+                int4_kwargs.update({k: v for k, v in overrides.items() if k != "primary_int8_convrot_compat"})
+            return INT4Converter(**int4_kwargs)
+        elif fmt == "w6a8":
+            from ..converters.w6a8_converter import W6A8Converter
+            excluded_keys = {"target_format", "scaling_mode", "primary_int8_convrot_compat"}
+            if not is_primary or fmt != target_format:
+                excluded_keys.add("block_size")
+            w6a8_kwargs = {k: v for k, v in kwargs.items() if k not in excluded_keys}
+            w6a8_kwargs["convrot"] = True
+            w6a8_kwargs["dynamic_convrot"] = False
+            # --convrot-group-size of another primary format (INT8) says nothing about these layers
+            if fmt != target_format or w6a8_kwargs.get("convrot_group_size") is None:
+                w6a8_kwargs["convrot_group_size"] = W6A8_DEFAULT_CONVROT_GROUP_SIZE
+            if w6a8_kwargs.get("block_size") is None and "group_size" not in w6a8_kwargs:
+                w6a8_kwargs["group_size"] = W6A8_DEFAULT_GROUP_SIZE
+            w6a8_kwargs["has_bias"] = True
+            if overrides:
+                filtered_overrides = {k: v for k, v in overrides.items() if k != "primary_int8_convrot_compat"}
+                if "group_size" in filtered_overrides and "block_size" not in filtered_overrides:
+                    w6a8_kwargs.pop("block_size", None)
+                w6a8_kwargs.update(filtered_overrides)
+            return W6A8Converter(**w6a8_kwargs)
         else:
             return LearnedRoundingConverter(**kwargs)
 
@@ -233,6 +326,14 @@ def convert_to_fp8_scaled(
     def get_format_info(fmt: str) -> dict:
         """Returns dtype and format name for a quantization format."""
         format_map = {
+            "w6a8": {
+                "dtype": TARGET_W6A8_DTYPE,
+                "name": "W6A8"
+            },
+            "int4": {
+                "dtype": TARGET_INT4_DTYPE,
+                "name": "INT4"
+            },
             "int8": {
                 "dtype": TARGET_INT8_DTYPE,
                 "name": "INT8"
@@ -383,19 +484,9 @@ def convert_to_fp8_scaled(
                 use_layer_config = True
                 # Map format to layer_format type
                 fmt = layer_settings["format"]
-                if fmt.startswith("float8"):
-                    layer_format = "fp8"
-                elif fmt.startswith("int8"):
-                    layer_format = "int8"
-                elif fmt == "mxfp8":
-                    layer_format = "mxfp8"
-                elif fmt == "nvfp4":
-                    layer_format = "nvfp4"
-                else:
-                    layer_format = "fp8"  # fallback
+                layer_format = resolve_layer_config_format(fmt)
 
-        # Check --exclude-layers regex pattern (second priority: overrides --custom-layers and model filters;
-        # upstream 3d9b818, v1.4.1)
+        # Check --exclude-layers regex pattern (second priority: overrides --custom-layers and model filters)
         if not use_layer_config and exclude_pattern and exclude_pattern.search(key):
             exclusion_reason = "regex exclusion (--exclude-layers)"
 
@@ -407,10 +498,21 @@ def convert_to_fp8_scaled(
         # Check exclusion filters (only matters if not excluded, not custom matched, and not layer_config matched)
         # Uses MODEL_FILTERS registry for centralized filter definitions
         if not exclusion_reason and not use_custom and not use_layer_config:
-            for filter_name, skip_patterns in resolved_filter_patterns.items():
-                if skip_patterns and any(n in key for n in skip_patterns):
-                    exclusion_reason = f"{filter_name} skip"
-                    break
+            matched_filter = key_matches_model_filters(key, resolved_filter_patterns, resolved_filter_regexes)
+            if matched_filter is not None:
+                exclusion_reason = f"{matched_filter} skip"
+
+        # Defensive guard: MiniMax-H3 folded SVD rank-8 adaln_proj must stay unquantized
+        # (even if --fallback or custom overrides are active)
+        if filter_flags.get("minimaxh3") and "adaln_proj" in key and "final_layer" not in key:
+            shape = loader.get_shape(key)
+            if len(shape) == 2 and shape[1] <= 8:
+                info(f"({i + 1}/{total_weights}) Skipping MiniMax-H3 folded rank-8 layer: {key}")
+                original_tensor = loader.get_tensor(key)
+                new_tensors[key] = original_tensor.to(device="cpu", dtype=original_tensor.dtype)
+                loader.mark_processed(key)
+                skipped_count += 1
+                continue
 
         # Handle excluded layers: use fallback if available, otherwise skip
         if exclusion_reason and not use_custom and not use_layer_config:
@@ -470,15 +572,27 @@ def convert_to_fp8_scaled(
         if use_layer_config:
             # Create converter dynamically from layer_config settings
             cfg_overrides = {}
-            cfg_block_size = layer_settings.get("block_size")
+            cfg_block_size = layer_settings.get("group_size")
+            if cfg_block_size is None:
+                cfg_block_size = layer_settings.get("block_size")
             cfg_scaling_mode = layer_settings.get("scaling_mode")
             cfg_simple = layer_settings.get("simple", False)
+            cfg_convrot = layer_settings.get("convrot", False)
+            cfg_dynamic_convrot = layer_settings.get("dynamic_convrot", False)
+            cfg_convrot_group_size = layer_settings.get("convrot_group_size")
             if cfg_block_size is not None:
                 cfg_overrides["block_size"] = cfg_block_size
             if cfg_scaling_mode is not None:
                 cfg_overrides["scaling_mode"] = cfg_scaling_mode
             if cfg_simple:
                 cfg_overrides["no_learned_rounding"] = True
+            if cfg_convrot or cfg_dynamic_convrot:
+                cfg_overrides["convrot"] = True
+                cfg_overrides["dynamic_convrot"] = cfg_dynamic_convrot
+                if cfg_convrot_group_size is not None:
+                    cfg_overrides["convrot_group_size"] = cfg_convrot_group_size
+            elif cfg_convrot_group_size is not None:
+                cfg_overrides["convrot_group_size"] = cfg_convrot_group_size
             converter = create_converter_for_format(
                 layer_format,
                 cfg_overrides if cfg_overrides else None,
@@ -493,8 +607,63 @@ def convert_to_fp8_scaled(
 
         # Determine format type for this layer
         is_int8 = layer_format == "int8"
+        is_int4 = layer_format == "int4"
+        is_w6a8 = layer_format == "w6a8"
         is_mxfp8 = layer_format == "mxfp8"
         is_nvfp4 = layer_format == "nvfp4"
+
+        if is_int4:
+            from ..utils.convrot import supports_int4_convrot
+            if not supports_int4_convrot(original_tensor.shape[1]):
+                info(f"({i + 1}/{total_weights}) Skipping INT4 (K={original_tensor.shape[1]} not divisible by 64): {key}")
+                new_tensors[key] = original_tensor.to(device="cpu")
+                loader.mark_processed(key)
+                skipped_count += 1
+                continue
+
+        # W6A8 requires K % 256 == 0 for comfy-kitchen fused ConvRot kernel;
+        # auto-fallback to INT8 rowwise + ConvRot-64 when K % 64 == 0, else skip.
+        if is_w6a8:
+            from ..utils.convrot import resolve_w6a8_convrot_group_size
+            in_features = original_tensor.shape[1]
+            w6a8_group_size = getattr(converter, "group_size", W6A8_DEFAULT_GROUP_SIZE)
+            w6a8_convrot_gs = resolve_w6a8_convrot_group_size(
+                in_features,
+                requested_group_size=getattr(converter, "convrot_group_size", W6A8_DEFAULT_CONVROT_GROUP_SIZE),
+                dynamic=False,
+            )
+            if in_features % 32 != 0 or in_features % w6a8_group_size != 0 or w6a8_convrot_gs is None:
+                if in_features % 64 == 0:
+                    if "w6a8_int8_convrot64_fallback" not in converters:
+                        converters["w6a8_int8_convrot64_fallback"] = create_converter_for_format(
+                            "int8",
+                            {
+                                "scaling_mode": "row",
+                                "convrot": True,
+                                "convrot_group_size": 64,
+                                "dynamic_convrot": False,
+                                "no_learned_rounding": getattr(converter, "no_learned_rounding", no_learned_rounding),
+                            },
+                            is_primary=False,
+                        )
+                    info(
+                        f"({i + 1}/{total_weights}) Falling back to INT8 rowwise + ConvRot-64 "
+                        f"(K={in_features} not divisible by 256 for W6A8): {key}"
+                    )
+                    converter = converters["w6a8_int8_convrot64_fallback"]
+                    is_w6a8 = False
+                    is_int8 = True
+                else:
+                    info(
+                        f"({i + 1}/{total_weights}) Skipping W6A8 (incompatible shape K={in_features} for "
+                        f"group_size={w6a8_group_size}, convrot_group_size={W6A8_DEFAULT_CONVROT_GROUP_SIZE}, "
+                        "and not divisible by 64 for INT8 ConvRot-64): "
+                        f"{key}"
+                    )
+                    new_tensors[key] = original_tensor.to(device="cpu")
+                    loader.mark_processed(key)
+                    skipped_count += 1
+                    continue
 
         # Extract block depth from key (look for .0. .1. etc patterns)
         depth = -1
@@ -547,6 +716,28 @@ def convert_to_fp8_scaled(
                 original_tensor, key=key, depth=depth, has_bias=has_bias
             )
             dequant_s = block_scales  # For bias correction compatibility
+        elif is_w6a8:
+            # W6A8: (packed_qdata, s_rel, s_channel, dequant_w, extra_tensors)
+            in_features = original_tensor.shape[1]
+            cache_entry = calibration_data_cache.get(in_features)
+            calib_data_loaded = False
+            if isinstance(cache_entry, str):
+                with MemoryEfficientSafeOpen(cache_entry, low_memory=True) as calib_loader:
+                    calibration_data = calib_loader.get_tensor("calib_data")
+                calib_data_loaded = True
+            else:
+                calibration_data = cache_entry
+
+            q_tensor, w6a8_s_rel, w6a8_s_channel, dequant_w, extra_tensors = converter.convert(
+                original_tensor, key=key, depth=depth, calibration_data=calibration_data, has_bias=has_bias
+            )
+            dequant_s = w6a8_s_rel
+
+            if calib_data_loaded and calibration_data is not None:
+                del calibration_data
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         else:
             # FP8/INT8: (q_tensor, scale, dequant_w, extra_tensors)
             in_features = original_tensor.shape[1]
@@ -570,6 +761,11 @@ def convert_to_fp8_scaled(
                 if convrot_applied:
                     convrot_group_size = applied_group
 
+            if is_int4:
+                # Known only after convert(): the header entry must name the group this layer was rotated with
+                convrot_applied = True
+                convrot_group_size = converter.last_group_size
+
             # Cleanup calibration_data immediately if loaded from disk to prevent OOM
             if calib_data_loaded and calibration_data is not None:
                 del calibration_data
@@ -585,7 +781,7 @@ def convert_to_fp8_scaled(
 
         if comfy_quant is True:
             # Use the converter's block_size (respects custom/fallback overrides)
-            layer_block_size = converter.block_size
+            layer_block_size = getattr(converter, "block_size", None) or block_size
 
             # Determine full_precision_matrix_mult: per-layer config takes priority over global, then custom layers
             layer_full_precision_mm = full_precision_matrix_mult
@@ -605,7 +801,8 @@ def convert_to_fp8_scaled(
                 comfy_quant_format = "mxfp8"
                 block_size_for_meta = 32  # MXFP8 fixed block size
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    "mxfp8", block_size=32,
+                    "mxfp8",
+                    block_size=32,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -616,7 +813,37 @@ def convert_to_fp8_scaled(
                 comfy_quant_format = "nvfp4"
                 block_size_for_meta = 16  # NVFP4 fixed block size
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    "nvfp4", block_size=16,
+                    "nvfp4",
+                    block_size=16,
+                    full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
+                    orig_dtype=quantized_orig_dtype,
+                )
+            elif is_int4:
+                new_tensors[f"{base_name}.weight_scale"] = dequant_s.to(device="cpu", dtype=SCALE_DTYPE).detach().clone()
+                comfy_quant_format = "convrot_w4a4"
+                block_size_for_meta = None
+                resolved_groupsize = getattr(converter, "last_group_size",
+                                             None) or getattr(converter, "convrot_group_size", convrot_group_size)
+                comfy_quant_tensor = create_comfy_quant_tensor(
+                    "convrot_w4a4",
+                    convrot=True,
+                    convrot_groupsize=resolved_groupsize,
+                    full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
+                    orig_dtype=quantized_orig_dtype,
+                )
+            elif is_w6a8:
+                new_tensors[f"{base_name}.weight_s_rel"] = w6a8_s_rel.to(device="cpu").detach().clone()
+                new_tensors[f"{base_name}.weight_s_channel"] = w6a8_s_channel.to(device="cpu",
+                                                                                 dtype=SCALE_DTYPE).detach().clone()
+                comfy_quant_format = "w6a8_int8"
+                block_size_for_meta = getattr(converter, "last_quant_group_size",
+                                              None) or getattr(converter, "group_size", W6A8_DEFAULT_GROUP_SIZE)
+                w6a8_convrot_groupsize = getattr(converter, "last_group_size", None
+                                                 ) or getattr(converter, "convrot_group_size", W6A8_DEFAULT_CONVROT_GROUP_SIZE)
+                comfy_quant_tensor = create_comfy_quant_tensor(
+                    "w6a8_int8",
+                    block_size=block_size_for_meta,
+                    convrot_groupsize=w6a8_convrot_groupsize,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -633,9 +860,11 @@ def convert_to_fp8_scaled(
 
                 # Use correct INT8 format
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    comfy_quant_format, block_size=block_size_for_meta,
+                    comfy_quant_format,
+                    block_size=block_size_for_meta,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
-                    convrot=convrot_applied, convrot_groupsize=convrot_group_size if convrot_applied else None,
+                    convrot=convrot_applied,
+                    convrot_groupsize=convrot_group_size if convrot_applied else None,
                     per_row=per_row if converter.scaling_mode == "row" else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -671,7 +900,8 @@ def convert_to_fp8_scaled(
                 block_size_for_meta = fp8_block_size
 
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    fp8_format, block_size=fp8_block_size,
+                    fp8_format,
+                    block_size=fp8_block_size,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -688,12 +918,16 @@ def convert_to_fp8_scaled(
                 # Reconstruct the dict that was used to create the tensor
                 meta_entry = {"format": comfy_quant_format}
                 meta_entry["orig_dtype"] = quantized_orig_dtype
-                block_based_formats = {"int8_blockwise", "float8_e4m3fn_blockwise", "mxfp8", "nvfp4"}
+                block_based_formats = {
+                    "int8_blockwise", "float8_e4m3fn_blockwise", "mxfp8", "nvfp4", "w6a8_int8", "asym_w4a8_int8"
+                }
                 if block_size_for_meta is not None and comfy_quant_format in block_based_formats:
                     meta_entry["group_size"] = block_size_for_meta
                 if layer_full_precision_mm:
                     meta_entry["full_precision_matrix_mult"] = True
-                if convrot_applied:
+                if is_w6a8:
+                    meta_entry["convrot_groupsize"] = w6a8_convrot_groupsize
+                elif convrot_applied:
                     meta_entry["convrot"] = True
                     meta_entry["convrot_groupsize"] = convrot_group_size
 
@@ -753,24 +987,66 @@ def convert_to_fp8_scaled(
                         retry_count = 0
                         max_retries = 10
 
+                        X_calib_dev = None
+                        W_orig_dev = None
+                        W_dequant_dev = None
+                        b_orig_dev = None
+                        weight_error = None
+                        output_error = None
+                        bias_correction = None
+                        b_new = None
+                        w_orig_c = None
+                        w_deq_c = None
+                        weight_error_c = None
+                        output_error_c = None
                         while True:
                             try:
                                 X_calib_dev = calib_data[:current_samples].to(device=device)
-                                W_orig_dev = original_tensor.to(device=device, dtype=COMPUTE_DTYPE)
-                                W_dequant_dev = dequant_w.to(device=device, dtype=COMPUTE_DTYPE)
-                                b_orig_dev = original_bias.to(device=device, dtype=COMPUTE_DTYPE)
-                                weight_error = W_orig_dev - W_dequant_dev
-                                output_error = X_calib_dev @ weight_error.T
-                                bias_correction = output_error.mean(dim=0)
-                                b_new = b_orig_dev - bias_correction
-                                new_tensors[bias_key] = b_new.to(device="cpu", dtype=original_bias.dtype)
+                                if low_memory and torch.device(device).type == "cuda":
+                                    out_features = original_tensor.shape[0]
+                                    row_chunk_sz = converter_kwargs.get("row_chunk_size")
+                                    if row_chunk_sz == 0:
+                                        row_chunk_sz = out_features
+                                    elif row_chunk_sz is None:
+                                        budget = converter_kwargs.get("chunk_budget")
+                                        if budget is None:
+                                            budget = 4 * 1024 * 1024
+                                        row_chunk_sz = out_features if budget <= 0 else max(1, budget // max(1, in_features))
+                                    bias_correction = torch.empty(out_features, device="cpu", dtype=COMPUTE_DTYPE)
+                                    for r0 in range(0, out_features, row_chunk_sz):
+                                        r1 = min(r0 + row_chunk_sz, out_features)
+                                        w_orig_c = original_tensor[r0:r1].to(device=device, dtype=COMPUTE_DTYPE)
+                                        w_deq_c = dequant_w[r0:r1].to(device=device, dtype=COMPUTE_DTYPE)
+                                        weight_error_c = w_orig_c - w_deq_c
+                                        output_error_c = X_calib_dev @ weight_error_c.T
+                                        bias_correction[r0:r1] = output_error_c.mean(dim=0).to(device="cpu")
+                                        w_orig_c = w_deq_c = weight_error_c = output_error_c = None
+                                    b_new = original_bias.to(device="cpu", dtype=COMPUTE_DTYPE) - bias_correction
+                                    new_tensors[bias_key] = b_new.to(dtype=original_bias.dtype)
+                                else:
+                                    W_orig_dev = original_tensor.to(device=device, dtype=COMPUTE_DTYPE)
+                                    W_dequant_dev = dequant_w.to(device=device, dtype=COMPUTE_DTYPE)
+                                    b_orig_dev = original_bias.to(device=device, dtype=COMPUTE_DTYPE)
+                                    weight_error = W_orig_dev - W_dequant_dev
+                                    output_error = X_calib_dev @ weight_error.T
+                                    bias_correction = output_error.mean(dim=0)
+                                    b_new = b_orig_dev - bias_correction
+                                    new_tensors[bias_key] = b_new.to(device="cpu", dtype=original_bias.dtype)
                                 print(
                                     f"    - Original bias mean : {original_bias.mean().item():.6f}\n    - Corrected bias mean: {new_tensors[bias_key].mean().item():.6f}"
                                 )
-                                del (
-                                    W_orig_dev, W_dequant_dev, X_calib_dev, b_orig_dev, weight_error, output_error,
-                                    bias_correction, b_new
-                                )
+                                X_calib_dev = None
+                                W_orig_dev = None
+                                W_dequant_dev = None
+                                b_orig_dev = None
+                                weight_error = None
+                                output_error = None
+                                bias_correction = None
+                                b_new = None
+                                w_orig_c = None
+                                w_deq_c = None
+                                weight_error_c = None
+                                output_error_c = None
                                 if device == "cuda":
                                     torch.cuda.empty_cache()
                                 break
@@ -779,15 +1055,18 @@ def convert_to_fp8_scaled(
                                 if not is_oom:
                                     raise
 
-                                for var in [
-                                    "X_calib_dev", "W_orig_dev", "W_dequant_dev", "b_orig_dev", "weight_error", "output_error",
-                                    "bias_correction", "b_new"
-                                ]:
-                                    if var in locals():
-                                        try:
-                                            del locals()[var]
-                                        except KeyError:
-                                            pass
+                                X_calib_dev = None
+                                W_orig_dev = None
+                                W_dequant_dev = None
+                                b_orig_dev = None
+                                weight_error = None
+                                output_error = None
+                                bias_correction = None
+                                b_new = None
+                                w_orig_c = None
+                                w_deq_c = None
+                                weight_error_c = None
+                                output_error_c = None
                                 gc.collect()
                                 if device == "cuda":
                                     torch.cuda.empty_cache()
@@ -810,7 +1089,7 @@ def convert_to_fp8_scaled(
                 new_tensors[bias_key] = loader.get_tensor(bias_key)
 
         # T5XXL/Mistral fallback: ensure input scale exists with correct key format
-        if text_encoder_filter:
+        if text_encoder_filter and not (is_w6a8 or is_int4 or is_mxfp8 or is_nvfp4):
             if comfy_quant and f"{base_name}.input_scale" not in new_tensors:
                 new_tensors[f"{base_name}.input_scale"] = dequant_s.to(device="cpu", dtype=SCALE_DTYPE).detach().clone()
             elif not comfy_quant and f"{base_name}.scale_input" not in new_tensors:
@@ -824,11 +1103,19 @@ def convert_to_fp8_scaled(
                 info(f"    - Final Dequant Scale value: {new_scale}\n    - Final Weight shape       : {q_tensor.shape}")
             else:
                 info(f"    - Final Dequant Scale shape: {new_scale.shape}\n    - Final Weight shape       : {q_tensor.shape}")
+        elif is_w6a8 and f"{base_name}.weight_s_rel" in new_tensors:
+            info(
+                f"    - Final W6A8 s_rel shape    : {new_tensors[f'{base_name}.weight_s_rel'].shape} ({new_tensors[f'{base_name}.weight_s_rel'].dtype})\n"
+                f"    - Final W6A8 s_channel shape: {new_tensors[f'{base_name}.weight_s_channel'].shape}\n"
+                f"    - Final Weight shape        : {q_tensor.shape}"
+            )
         info("-" * 60)
 
         # Immediate VRAM reclamation for low_memory mode
         q_tensor = None
         dequant_s = None
+        w6a8_s_rel = None
+        w6a8_s_channel = None
         dequant_w = None
         extra_tensors = None
         original_tensor = None
@@ -852,6 +1139,7 @@ def convert_to_fp8_scaled(
         resolved_output_dtype,
         preserve_pattern,
         filter_flags,
+        exclude_pattern=exclude_pattern,
     )
     if cast_count:
         info(f"Converted {cast_count} unquantized 2D weight tensors to the output dtype policy")

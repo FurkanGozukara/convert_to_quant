@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+from typing import Optional
 
 import torch
 from safetensors import safe_open
@@ -23,8 +24,13 @@ from ..config.layer_config import (
     load_layer_config,
 )
 from ..constants import (
+    DEFAULT_CHUNK_ELEM_BUDGET,
     MODEL_FILTERS,
     TARGET_FP8_DTYPE,
+    get_model_filter_config,
+    key_matches_model_filters,
+    resolve_model_filter_patterns,
+    resolve_model_filter_regexes,
 )
 from ..formats.format_migration import (
     convert_fp8_scaled_to_comfy_quant,
@@ -120,7 +126,11 @@ def analyze_dry_run(args) -> None:
     layer_config = load_layer_config(args.layer_config) if args.layer_config else None
     filter_flags = extract_filter_flags(args)
 
-    if args.nvfp4:
+    if args.int4:
+        primary_format = "int4"
+    elif args.w6a8:
+        primary_format = "w6a8"
+    elif args.nvfp4:
         primary_format = "nvfp4"
     elif args.mxfp8:
         primary_format = "mxfp8"
@@ -134,16 +144,21 @@ def analyze_dry_run(args) -> None:
     with safe_open(args.input, framework="pt", device="cpu") as checkpoint:
         all_keys = list(checkpoint.keys())
         candidates = []
+        tensor_shapes = {}
         for key in all_keys:
             if not key.endswith(".weight"):
                 passthrough_count += 1
                 continue
             tensor_slice = checkpoint.get_slice(key)
             shape = tuple(tensor_slice.get_shape())
+            tensor_shapes[key] = shape
             if len(shape) != 2:
                 passthrough_count += 1
                 continue
             candidates.append((key, shape))
+
+        filter_patterns = resolve_model_filter_patterns(filter_flags, all_keys, tensor_shapes=tensor_shapes)
+        filter_regexes = resolve_model_filter_regexes(filter_flags)
 
         print("Dry-run analysis (no conversion will be performed)")
         print(f"Input: {args.input}")
@@ -158,7 +173,7 @@ def analyze_dry_run(args) -> None:
             for filter_name, enabled in filter_flags.items():
                 if not enabled:
                     continue
-                remove_patterns = MODEL_FILTERS[filter_name].get("remove", [])
+                remove_patterns = get_model_filter_config(filter_name).get("remove", [])
                 if any(pattern in key for pattern in remove_patterns):
                     remove_reason = f"{filter_name} remove"
                     break
@@ -172,14 +187,17 @@ def analyze_dry_run(args) -> None:
                     if layer_config
                     else None
                 )
-                if settings:
+                if filter_flags.get("minimaxh3") and "adaln_proj" in key and "final_layer" not in key and shape[1] <= 8:
+                    route_kind = "skip"
+                    route = "minimaxh3 folded rank-8 layer"
+                elif settings:
                     if settings.get("skip", False):
                         route_kind = "skip"
                         route = "layer-config skip"
                     else:
                         route_kind = "config"
                         route = str(settings["format"])
-                elif custom_pattern and custom_pattern.search(key):
+                elif custom_pattern and custom_pattern.search(key) and not (exclude_pattern and exclude_pattern.search(key)):
                     route_kind = "custom"
                     route = str(args.custom_type or primary_format)
                 else:
@@ -187,14 +205,9 @@ def analyze_dry_run(args) -> None:
                     if exclude_pattern and exclude_pattern.search(key):
                         exclusion_reason = "--exclude-layers"
                     if exclusion_reason is None:
-                        for filter_name, enabled in filter_flags.items():
-                            if not enabled:
-                                continue
-                            config = MODEL_FILTERS[filter_name]
-                            patterns = config.get("exclude", []) + config.get("highprec", [])
-                            if any(pattern in key for pattern in patterns):
-                                exclusion_reason = f"{filter_name} filter"
-                                break
+                        matched_filter = key_matches_model_filters(key, filter_patterns, filter_regexes)
+                        if matched_filter:
+                            exclusion_reason = f"{matched_filter} filter"
                     if exclusion_reason:
                         if args.fallback:
                             route_kind = "fallback"
@@ -221,6 +234,18 @@ def analyze_dry_run(args) -> None:
                         route_kind = "skip"
                         route = f"performance heuristic (block {active_block_size})"
 
+                # Widths the ConvRot kernels cannot take, as the conversion handles them
+                if route_kind not in {"skip", "remove"}:
+                    if route in ("int4", "int4_convrot_w4a4", "convrot_w4a4") and shape[1] % 64 != 0:
+                        route_kind = "skip"
+                        route = "width not divisible by 64"
+                    elif route in ("w6a8", "w6a8_int8") and shape[1] % 256 != 0:
+                        if shape[1] % 64 == 0:
+                            route = "int8 (ConvRot 64, width not divisible by 256)"
+                        else:
+                            route_kind = "skip"
+                            route = "width not divisible by 64"
+
             route_label = f"{route_kind}:{route}"
             routes[route_label] = routes.get(route_label, 0) + 1
             print(f"[{index}/{len(candidates)}] {key} {list(shape)} -> {route_label}")
@@ -240,9 +265,9 @@ def get_parser() -> MultiHelpArgumentParser:
     """Create and return the argument parser."""
     parser = MultiHelpArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Convert safetensors weights to Scaled FP8 format.\n\n"
+        description="Convert safetensors weights to quantized formats (FP8, INT8, INT4, W6A8, NVFP4, MXFP8).\n\n"
         "Default behavior: FP8 quantization with per-tensor scaling.\n"
-        "For INT8 and other experimental options, see --help-experimental.\n"
+        "For INT8, INT4, W6A8, and other experimental options, see --help-experimental.\n"
         "For model-specific layer exclusions, see --help-filters.\n"
         "For advanced LR tuning and early stopping, see --help-advanced.\n"
         "For conversion and utility modes, see --help-modes.",
@@ -261,6 +286,14 @@ def get_parser() -> MultiHelpArgumentParser:
     )
     parser.add_argument("--int8", action="store_true", help="Use INT8 block-wise quantization instead of FP8.")
     parser.add_argument(
+        "--int4", action="store_true",
+        help="Use INT4 ConvRot W4A4 (4-bit weight, 4-bit activation) quantization with group-wise Hadamard rotation."
+    )
+    parser.add_argument(
+        "--w6a8", action="store_true",
+        help="Use W6A8 (6-bit uniform ConvRot weight, INT8 activation) quantization (ComfyUI w6a8_int8 format)."
+    )
+    parser.add_argument(
         "--convrot", action="store_true",
         help="Enable group-wise Hadamard rotation (ConvRot) for INT8 row-wise quantization to improve quality."
     )
@@ -269,8 +302,8 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Group size for ConvRot (must be power of 4: 4, 16, 64, 256, 1024). Default: 256"
     )
     parser.add_argument(
-        "--dynamic-convrot", "--dynamic_convrot", action="store_true", dest="dynamic_convrot",
-        help="Enable dynamic group-wise Hadamard rotation (ConvRot) for INT8 row-wise scaling (minimum 256 group size) based on each layer's max compatible group size."
+        "--dynamic-convrot", "--dynamic_convrot", action="store_true", dest="dynamic_convrot", help=
+        "Enable dynamic group-wise Hadamard rotation (ConvRot) for INT8 row-wise scaling (minimum 256 group size) based on each layer's max compatible group size."
     )
     parser.add_argument(
         "--nvfp4", action="store_true",
@@ -289,20 +322,19 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Path to tensorwise FP8 model to steal scales from (for --make-hybrid-mxfp8)."
     )
     parser.add_argument(
-        "--fallback", type=str, default=None, choices=["fp8", "int8", "mxfp8", "nvfp4"],
+        "--fallback", type=str, default=None, choices=["fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8"],
         help="Fallback quantization type for excluded layers (instead of keeping original precision)."
     )
     parser.add_argument(
         "--custom-layers", "--custom_layers", type=str, default=None, dest="custom_layers",
-        help="Regex pattern for layers to quantize with custom type. Takes priority over exclusions."
+        help="Regex pattern for layers to quantize with custom type. Overrides the model filters; --exclude-layers wins over it."
     )
     parser.add_argument(
         "--exclude-layers", "--exclude_layers", type=str, default=None, dest="exclude_layers",
         help="Regex pattern for layers to exclude from quantization (keep original precision or use fallback)."
     )
     parser.add_argument(
-        "--output-dtype", "--output_dtype", type=str, default="bfloat16", dest="output_dtype",
-        choices=["bfloat16", "float16"],
+        "--output-dtype", "--output_dtype", type=str, default="bfloat16", dest="output_dtype", choices=["bfloat16", "float16"],
         help="Compute dtype recorded for quantized layers and output dtype for unquantized 2D weights."
     )
     parser.add_argument(
@@ -310,8 +342,8 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Regex for unquantized 2D weight keys that must retain their source dtype."
     )
     parser.add_argument(
-        "--custom-type", "--custom_type", type=str, default=None, dest="custom_type", choices=["fp8", "int8", "mxfp8", "nvfp4"],
-        help="Quantization type for custom layer matches."
+        "--custom-type", "--custom_type", type=str, default=None, dest="custom_type",
+        choices=["fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8"], help="Quantization type for custom layer matches."
     )
     # Custom-type parameter overrides
     parser.add_argument(
@@ -404,6 +436,10 @@ def get_parser() -> MultiHelpArgumentParser:
     parser.add_argument(
         "--calib_cpu", "--calib-cpu", action="store_true", dest="calib_cpu", help=
         "Store calibration data cache on CPU instead of disk (when using --low-memory). Always True if --low-memory is not used."
+    )
+    parser.add_argument(
+        "--calib-scale", "--calib_scale", type=float, default=1.0, dest="calib_scale",
+        help="Calibration sample scaling multiplier."
     )
     parser.add_argument(
         "--manual_seed", "--manual-seed", type=int, default=-1, dest="manual_seed",
@@ -717,16 +753,106 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         help="Use streaming tensor loading to reduce RAM usage (recommended for models >50%% of available RAM)"
     )
 
+    # Row-chunked streaming & memory control (advanced)
+    parser.add_argument(
+        "--chunk-budget",
+        "--chunk_budget",
+        type=int,
+        default=None,
+        dest="chunk_budget",
+        help=(
+            "Max weights (rows * cols) processed per chunk to lower peak VRAM on large 2D layers; "
+            f"smaller uses less VRAM, 0 processes the whole layer at once (default: {DEFAULT_CHUNK_ELEM_BUDGET})."
+        ),
+    )
+    parser.add_argument(
+        "--row-chunk-size",
+        "--row_chunk_size",
+        type=int,
+        default=None,
+        dest="row_chunk_size",
+        help=(
+            "Fixed number of rows per chunk (overrides --chunk-budget; must be > 0). "
+            "Lower uses less VRAM; rounded down to the format's block alignment when needed."
+        ),
+    )
+    parser.add_argument(
+        "--no-row-chunking",
+        "--no_row_chunking",
+        action="store_true",
+        dest="no_row_chunking",
+        help=(
+            "Turn off row chunking and process each full weight matrix at once. "
+            "Fastest when VRAM is plentiful; cannot be combined with --chunk-budget > 0 or --row-chunk-size."
+        ),
+    )
+    parser.add_argument(
+        "--no-chunk-empty-cache",
+        "--no_chunk_empty_cache",
+        action="store_true",
+        dest="no_chunk_empty_cache",
+        help=(
+            "Skip clearing the CUDA cache between row chunks. "
+            "Usually faster, but may raise peak VRAM on tight GPUs; OOM recovery still clears the cache."
+        ),
+    )
+
+    # OOM recovery options for LearnedRoundingConverter FP8/INT8 paths (advanced)
+    parser.add_argument(
+        "--oom-cpu-fallback",
+        "--oom_cpu_fallback",
+        action="store_true",
+        dest="oom_cpu_fallback",
+        help=(
+            "If CUDA runs out of memory even after retries, retry that layer on --oom-fallback-device "
+            "instead of aborting (FP8/INT8 learned-rounding paths only; off by default)."
+        ),
+    )
+    parser.add_argument(
+        "--oom-fallback-device",
+        "--oom_fallback_device",
+        type=str,
+        default="cpu",
+        dest="oom_fallback_device",
+        help=(
+            "Device to move a layer to when --oom-cpu-fallback triggers (e.g. cpu); "
+            "non-default values require --oom-cpu-fallback."
+        ),
+    )
+    parser.add_argument(
+        "--oom-fallback-simple",
+        "--oom_fallback_simple",
+        action="store_true",
+        dest="oom_fallback_simple",
+        help=(
+            "Switch the OOM fallback retry to fast simple rounding instead of learned rounding "
+            "so CPU fallback stays fast. Requires --oom-cpu-fallback."
+        ),
+    )
+    parser.add_argument(
+        "--oom-max-attempts",
+        "--oom_max_attempts",
+        type=int,
+        default=10,
+        dest="oom_max_attempts",
+        help=(
+            "Number of OOM retry attempts (shrinking SVD/calibration params each try) before failing "
+            "or falling back in FP8/INT8 learned-rounding paths (must be >= 1)."
+        ),
+    )
+
     return parser
 
 
-def run_conversion(args):
+def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     """Run the conversion process with the provided arguments."""
+    if parser is None:
+        parser = get_parser()
+
     # Apply default block_size=128 when block scaling mode is active and no explicit value given
     if args.block_size is None:
-        needs_block = (args.int8 and getattr(args, "scaling_mode", "tensor") != "tensor") or getattr(
-            args, "scaling_mode", "tensor"
-        ) in ("block", "block2d", "block3d") or args.custom_type == "int8" or args.fallback == "int8"
+        needs_block = (args.int8 and getattr(args, "scaling_mode", "tensor")
+                       != "tensor") or getattr(args, "scaling_mode", "tensor") in ("block", "block2d", "block3d")
         if needs_block:
             args.block_size = 128
 
@@ -738,6 +864,38 @@ def run_conversion(args):
 
     # Initialize logging framework with user's verbosity preference
     setup_logging(args.verbose)
+
+    # Extract and validate row-chunking and OOM recovery flags before any early returns
+    chunk_budget = getattr(args, "chunk_budget", None)
+    row_chunk_size = getattr(args, "row_chunk_size", None)
+    no_row_chunking = getattr(args, "no_row_chunking", False)
+    no_chunk_empty_cache = getattr(args, "no_chunk_empty_cache", False)
+    oom_cpu_fallback = getattr(args, "oom_cpu_fallback", False)
+    oom_fallback_device = getattr(args, "oom_fallback_device", "cpu")
+    oom_fallback_simple = getattr(args, "oom_fallback_simple", False)
+    oom_max_attempts = getattr(args, "oom_max_attempts", 10)
+
+    if chunk_budget is not None and chunk_budget < 0:
+        parser.error("--chunk-budget must be >= 0 (0 disables row chunking).")
+    if row_chunk_size is not None and row_chunk_size <= 0:
+        parser.error("--row-chunk-size must be > 0 (use --no-row-chunking or --chunk-budget 0 to disable).")
+    if oom_max_attempts < 1:
+        parser.error("--oom-max-attempts must be >= 1.")
+    if no_row_chunking and ((chunk_budget is not None and chunk_budget > 0) or row_chunk_size is not None):
+        parser.error("--no-row-chunking cannot be combined with --chunk-budget > 0 or --row-chunk-size.")
+    if (oom_fallback_simple or oom_fallback_device != "cpu") and not oom_cpu_fallback:
+        parser.error("--oom-fallback-simple and --oom-fallback-device require --oom-cpu-fallback.")
+    if oom_cpu_fallback:
+        try:
+            torch.device(oom_fallback_device)
+        except (RuntimeError, ValueError, TypeError):
+            parser.error(f"Invalid --oom-fallback-device: {oom_fallback_device!r}")
+
+    resolved_chunk_budget = (
+        0 if no_row_chunking else (chunk_budget if chunk_budget is not None else DEFAULT_CHUNK_ELEM_BUDGET)
+    )
+    resolved_row_chunk_size = None if no_row_chunking else row_chunk_size
+    resolved_chunk_empty_cache = not no_chunk_empty_cache
 
     # Set global scale normalization flag from CLI
     global NORMALIZE_SCALES_ENABLED
@@ -938,6 +1096,10 @@ def run_conversion(args):
                 lora_depth=args.lora_depth,
                 lora_ar_threshold=args.lora_ar_threshold,
                 lora_output=args.lora_output,
+                # Row-chunked streaming
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
             )
             return
 
@@ -1051,6 +1213,164 @@ def run_conversion(args):
                 lora_depth=args.lora_depth,
                 lora_ar_threshold=args.lora_ar_threshold,
                 lora_output=args.lora_output,
+                # Row-chunked streaming
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
+            )
+            return
+
+    # Handle INT4 ConvRot W4A4 quantization mode
+    if args.int4:
+        needs_mixing = args.custom_type or args.fallback or args.layer_config
+        if needs_mixing:
+            print("INT4 with custom/fallback/layer_config: using unified quantization path")
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                args.output = f"{base}_int4_convrot_mixed.safetensors"
+            args.int8 = False
+        else:
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                prefix = "simple_" if args.simple else "learned_"
+                filter_flags = extract_filter_flags(args)
+                has_filters = any(filter_flags.values())
+                has_custom = bool(args.custom_layers)
+                mixed_suffix = "mixed" if (has_filters or has_custom) else ""
+                args.output = f"{base}_{prefix}int4_convrot_w4a4{mixed_suffix}.safetensors"
+
+            if not os.path.exists(args.input):
+                print(f"Error: Input file not found: {args.input}")
+                return
+
+            if os.path.abspath(args.input) == os.path.abspath(args.output):
+                print("Error: Output file cannot be same as input.")
+                return
+
+            seed = int(torch.randint(0, 2**32 - 1, ()).item()) if args.manual_seed == -1 else args.manual_seed
+            print(f"Using seed: {seed}")
+            filter_flags = extract_filter_flags(args)
+
+            from ..formats.int4_conversion import convert_to_int4
+            convert_to_int4(
+                args.input,
+                args.output,
+                filter_flags=filter_flags,
+                exclude_layers=args.exclude_layers,
+                output_dtype=args.output_dtype,
+                preserve_layers=args.preserve_layers,
+                simple=args.simple,
+                convrot=True,
+                convrot_group_size=args.convrot_group_size,
+                dynamic_convrot=args.dynamic_convrot,
+                calib_scale=getattr(args, "calib_scale", 1.0),
+                device=args.device,
+                calib_samples=args.calib_samples,
+                seed=seed,
+                comfy_quant=args.comfy_quant,
+                save_quant_metadata=args.save_quant_metadata,
+                full_precision_matrix_mult=args.full_precision_matrix_mult,
+                low_memory=args.low_memory,
+                optimizer=args.optimizer,
+                num_iter=args.num_iter,
+                lr=args.lr,
+                lr_schedule=args.lr_schedule,
+                top_p=args.top_p,
+                min_k=args.min_k,
+                max_k=args.max_k,
+                full_matrix=args.full_matrix,
+                scale_optimization=args.scale_optimization,
+                use_speed=args.use_speed,
+                lr_gamma=args.lr_gamma,
+                lr_patience=args.lr_patience,
+                lr_factor=args.lr_factor,
+                lr_min=args.lr_min,
+                lr_cooldown=args.lr_cooldown,
+                lr_threshold=args.lr_threshold,
+                early_stop_loss=args.early_stop_loss,
+                early_stop_lr=args.early_stop_lr,
+                early_stop_stall=args.early_stop_stall,
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
+            )
+            return
+
+    # Handle W6A8 (w6a8_int8) ConvRot quantization mode
+    if args.w6a8:
+        needs_mixing = args.custom_type or args.fallback or args.layer_config
+        if needs_mixing:
+            print("W6A8 with custom/fallback/layer_config: using unified quantization path")
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                args.output = f"{base}_w6a8_int8_mixed.safetensors"
+            args.int8 = False
+        else:
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                prefix = "simple_" if args.simple else "learned_"
+                filter_flags = extract_filter_flags(args)
+                has_filters = any(filter_flags.values())
+                has_custom = bool(args.custom_layers)
+                mixed_suffix = "mixed" if (has_filters or has_custom) else ""
+                args.output = f"{base}_{prefix}w6a8_int8{mixed_suffix}.safetensors"
+
+            if not os.path.exists(args.input):
+                print(f"Error: Input file not found: {args.input}")
+                return
+
+            if os.path.abspath(args.input) == os.path.abspath(args.output):
+                print("Error: Output file cannot be same as input.")
+                return
+
+            seed = int(torch.randint(0, 2**32 - 1, ()).item()) if args.manual_seed == -1 else args.manual_seed
+            print(f"Using seed: {seed}")
+            filter_flags = extract_filter_flags(args)
+
+            from ..formats.w6a8_conversion import convert_to_w6a8
+            convert_to_w6a8(
+                args.input,
+                args.output,
+                filter_flags=filter_flags,
+                exclude_layers=args.exclude_layers,
+                output_dtype=args.output_dtype,
+                preserve_layers=args.preserve_layers,
+                simple=args.simple,
+                convrot=True,
+                group_size=args.block_size if args.block_size is not None else 16,
+                convrot_group_size=args.convrot_group_size,
+                dynamic_convrot=args.dynamic_convrot,
+                calib_scale=getattr(args, "calib_scale", 1.0),
+                device=args.device,
+                calib_samples=args.calib_samples,
+                calib_cpu=args.calib_cpu,
+                seed=seed,
+                comfy_quant=args.comfy_quant,
+                save_quant_metadata=args.save_quant_metadata,
+                full_precision_matrix_mult=args.full_precision_matrix_mult,
+                low_memory=args.low_memory,
+                optimizer=args.optimizer,
+                num_iter=args.num_iter,
+                lr=args.lr,
+                lr_schedule=args.lr_schedule,
+                top_p=args.top_p,
+                min_k=args.min_k,
+                max_k=args.max_k,
+                full_matrix=args.full_matrix,
+                scale_optimization=args.scale_optimization,
+                use_speed=args.use_speed,
+                lr_gamma=args.lr_gamma,
+                lr_patience=args.lr_patience,
+                lr_factor=args.lr_factor,
+                lr_min=args.lr_min,
+                lr_cooldown=args.lr_cooldown,
+                lr_threshold=args.lr_threshold,
+                early_stop_loss=args.early_stop_loss,
+                early_stop_lr=args.early_stop_lr,
+                early_stop_stall=args.early_stop_stall,
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
             )
             return
 
@@ -1091,7 +1411,7 @@ def run_conversion(args):
     # Handle activation scale calibration mode (separate workflow)
     if args.actcal:
         try:
-            from .calibrate_activation_scales import (
+            from ..calibrate_activation_scales import (
                 calibrate_model,
                 load_lora_tensors,
                 patch_model_with_scales,
@@ -1207,8 +1527,8 @@ def run_conversion(args):
         print("Note: --comfy_quant auto-enabled (required for --custom-type mixed precision)")
         args.comfy_quant = True
 
-    # Only check FP8 support if not using INT8
-    if not args.int8:
+    # Only check FP8 support if not using INT8/INT4/W6A8
+    if not args.int8 and not args.int4 and not args.w6a8:
         try:
             _ = torch.zeros(1, dtype=TARGET_FP8_DTYPE, device="cuda" if torch.cuda.is_available() else "cpu")
         except (RuntimeError, TypeError):
@@ -1260,7 +1580,11 @@ def run_conversion(args):
     # Call convert_to_fp8_scaled with explicit args (no **kwargs footgun)
     # Determine primary_format for NVFP4/MXFP8 mixed mode (when they fall through here)
     primary_format = None
-    if args.nvfp4 and (args.custom_type or args.fallback or args.layer_config):
+    if args.int4:
+        primary_format = "int4"
+    elif args.w6a8:
+        primary_format = "w6a8"
+    elif args.nvfp4 and (args.custom_type or args.fallback or args.layer_config):
         primary_format = "nvfp4"
     elif args.mxfp8 and (args.custom_type or args.fallback or args.layer_config):
         primary_format = "mxfp8"
@@ -1346,13 +1670,21 @@ def run_conversion(args):
         lora_depth=args.lora_depth,
         lora_ar_threshold=args.lora_ar_threshold,
         lora_output=args.lora_output,
+        # Row-chunked streaming & OOM recovery
+        chunk_budget=resolved_chunk_budget,
+        row_chunk_size=resolved_row_chunk_size,
+        chunk_empty_cache=resolved_chunk_empty_cache,
+        oom_cpu_fallback=oom_cpu_fallback,
+        oom_fallback_device=oom_fallback_device,
+        oom_fallback_simple=oom_fallback_simple,
+        oom_max_attempts=oom_max_attempts,
     )
 
 
 def main():
     parser = get_parser()
     args = parser.parse_args()
-    run_conversion(args)
+    run_conversion(args, parser=parser)
 
 
 if __name__ == "__main__":

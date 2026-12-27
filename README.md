@@ -228,6 +228,8 @@ Load the output `.safetensors` file in ComfyUI like any other model.
 | **INT8 Tensor-wise**| `--int8 --scaling_mode tensor` | Turing+ runtime | Native `_scaled_mm` path |
 | **INT8 ConvRot**| `--int8 --scaling_mode row --convrot --convrot-group-size 256` | Turing+ runtime | Native row-wise layout with Hadamard rotation |
 | **Packed W4A8 ConvRot (Klein HQ)** | `--flux-klein-convrot-hq --flux-klein-precision int4 --flux-klein-int4-layout w4a8` | Current ComfyUI/comfy-kitchen | Grouped four-bit weights, INT8 activations, exact mixed policy |
+| **W6A8 ConvRot (6-bit)** | `--w6a8` | ComfyUI with comfy-kitchen 0.2.45 | Grouped six-bit weights, INT8 activations |
+| **W4A4 ConvRot (4-bit)** | `--int4` | ComfyUI with comfy-kitchen 0.2.45 | Row-wise four-bit weights and activations; smallest and least accurate |
 | **NVFP4 (4-bit)** | `--nvfp4` | Blackwell | Dual-scale optimization |
 | **MXFP8** | `--mxfp8` | Blackwell | Microscaling (E8M0) |
 
@@ -249,6 +251,34 @@ Group 256 remains the default when it divides the layer input width. Primary
 INT8 ConvRot layers otherwise use regular group 64 when compatible, including
 widths such as 2688.
 
+### W6A8 and W4A4 ConvRot
+
+Both store fewer bits per weight than INT8 and need a ComfyUI whose requirements pin comfy-kitchen 0.2.45 or newer.
+
+```bash
+# 6-bit weights, INT8 activations: 25% smaller than INT8
+ctq -i model.safetensors -o model-w6a8.safetensors --w6a8 --comfy_quant --save-quant-metadata --simple --low-memory
+
+# 4-bit weights and activations: half the size of INT8
+ctq -i model.safetensors -o model-w4a4.safetensors --int4 --comfy_quant --save-quant-metadata --simple --low-memory
+```
+
+W6A8 needs layer widths divisible by 256; other widths divisible by 64 become INT8 ConvRot with group 64, and the rest stay
+unquantized. W4A4 needs widths divisible by 64. Leave out `--simple` for learned rounding.
+
+### Memory control
+
+Large 2D layers are processed in chunks of rows (4,194,304 weights at a time by default), which lowers the VRAM peak.
+
+| Flag | Effect |
+|------|--------|
+| `--low-memory` | Stream tensors from the file and keep finished chunks in RAM instead of VRAM |
+| `--chunk-budget N` | Weights per chunk; smaller uses less VRAM, 0 turns chunking off |
+| `--row-chunk-size N` | Fixed number of rows per chunk |
+| `--no-row-chunking` | Whole layers at once |
+| `--no-chunk-empty-cache` | Keep the CUDA cache between chunks (faster, higher peak) |
+| `--oom-cpu-fallback` | Finish a layer on the CPU when FP8 / INT8 learned rounding runs out of VRAM after its retries; `--oom-fallback-simple` makes that step fast |
+
 For a deep dive into how these formats work, see **[FORMATS.md](docs/FORMATS.md)**.
 
 ---
@@ -268,7 +298,9 @@ For a deep dive into how these formats work, see **[FORMATS.md](docs/FORMATS.md)
 | T5-XXL | `--t5xxl` | Decoder removed |
 | Hunyuan Video| `--hunyuan`| Attention norms excluded |
 | WAN Video | `--wan` | Time embeddings excluded |
-| MiniMax H3 | `--minimaxh3` | Patch, conditioning, final, time, and token-refiner layers kept high-precision |
+| MiniMax H3 | `--minimaxh3` | Patch, conditioning, final, time, and token-refiner layers kept high-precision; files with folded rank-8 AdaLN layers are recognized and those layers stay unquantized |
+| Newer image models | `--moss_image`, `--fibo2`, `--mage_flow`, `--hidream_o1`, `--pan2`, `--pixeldit`, `--ming_image` | Embedders, modulation, and final layers kept high-precision |
+| Other | `--seedvr2`, `--minimax_music3`, `--direct3d`, `--trellis2`, `--umt5`, `--wevisone_vl` | Input, time, and output layers (or norms and embeddings) kept high-precision |
 
 *(See `--help-filters` for a full list of presets)*
 
@@ -290,6 +322,19 @@ For a deep dive into how these formats work, see **[FORMATS.md](docs/FORMATS.md)
 Define specific excluded layers with regex patterns for models with no exclusion preset(This is just example):
 ```bash
 ctq -i model.safetensors --exclude-layers "(double_blocks.[01]|final_layer|txt_attn.proj)" --comfy_quant
+```
+
+Excluded layers win over `--custom-layers`. Weights left out by `--exclude-layers` or a model preset keep the source dtype.
+
+### Different formats per layer
+`--layer-config` takes a JSON file of layer-name patterns. Besides the FP8 and INT8 formats it accepts `mxfp8`, `nvfp4`,
+`w6a8_int8` and `convrot_w4a4`, and INT8 rows can use ConvRot:
+```json
+{
+  "attn[.]to_(q|k|v)$": {"format": "int8_tensorwise", "scaling_mode": "row", "convrot": true, "convrot_group_size": 256},
+  "ff[.]net": {"format": "w6a8_int8"},
+  "final_layer": {"skip": true}
+}
 ```
 
 ### Scaling Modes
